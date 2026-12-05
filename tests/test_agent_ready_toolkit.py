@@ -332,3 +332,28 @@ def test_perm_missing_accepts_content_script_hosts_without_tabs(tmp_path):
     )
     result = run_cmd(sys.executable, "scripts/ls-check.py", str(tmp_path))
     assert "'chrome.tabs.query' used but 'tabs'" not in result.stdout, result.stdout
+
+
+def _brand_result(tmp_path, check_id):
+    result = run_cmd(sys.executable, "scripts/ls-check.py", str(tmp_path), "--only", "brand", "--json")
+    payload = json.loads(result.stdout)
+    return next(c for c in payload["categories"]["brand"] if c["id"] == check_id)
+
+
+def test_brand_gradient_not_applicable_without_a_page(tmp_path):
+    """An extension with no HTML page (a content script that injects a panel)
+    has no body to give a background to. Found on the Aaron extension,
+    2026-12-05: the rule failed it and the commit hook refused the folder."""
+    _write_ext_manifest(tmp_path)
+    (tmp_path / "panel.css").write_text(".panel { background: #fff; }\n")
+    (tmp_path / "content.js").write_text("// injects the panel\n")
+
+    assert _brand_result(tmp_path, "BRAND-GRADIENT")["passed"] is True
+
+    # With a page, the rule still applies and still fails without the gradient.
+    (tmp_path / "popup.html").write_text("<html><body>hi</body></html>")
+    (tmp_path / "popup.css").write_text("body { background: #fff; }\n")
+    assert _brand_result(tmp_path, "BRAND-GRADIENT")["passed"] is False
+
+    (tmp_path / "popup.css").write_text("body { background: var(--ls-bg-gradient); }\n")
+    assert _brand_result(tmp_path, "BRAND-GRADIENT")["passed"] is True

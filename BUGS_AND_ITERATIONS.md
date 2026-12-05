@@ -216,3 +216,10 @@ _No entries yet. Document bugs, fixes, and iterations here as they occur._
 - **Root cause:** LS-1's `tabs_satisfied` only looked at `permissions`/`host_permissions`; Chrome's effective host set is `host_permissions ∪ content_scripts.matches`.
 - **Fix:** `tabs_satisfied` now also counts content-script match patterns (ported to canonical `Claude x LoveSpark/scripts/ls-check.py` as well, function-by-function per the fork rule). Regression test `test_perm_missing_accepts_content_script_hosts_without_tabs`. Version 0.1.2 → 0.1.3.
 - **Prevention:** The test pins the rule; any future "tabs required" heuristic must enumerate all three host-access sources.
+
+## 2026-12-05 — LS-3: BRAND-GRADIENT false positive on an extension with no HTML page
+
+- **Problem:** `reading/public-knowledge-unblocker` (a content script that injects a panel, no popup or page) failed BRAND-GRADIENT, and the lovespark-extensions commit hook refused the folder.
+- **Root cause:** the rule looked for `body { ... --ls-bg-gradient }` in any stylesheet and failed when none had it, without asking whether the extension has a page with a body at all. The canonical `scripts/ls-check.py` already returned N/A for this case; the fix had never been ported to this fork.
+- **Fix:** `check_brand_gradient` returns N/A when the project has no HTML file (ported from canonical, function only, per the fork rule). Regression test `test_brand_gradient_not_applicable_without_a_page` failed before the fix and passes after; it also pins that a page without the gradient still fails. Suite 20 of 20. Version 0.1.3 -> 0.1.4.
+- **Prevention:** the two copies of ls-check.py drift. Open: one source for both (failures ledger).

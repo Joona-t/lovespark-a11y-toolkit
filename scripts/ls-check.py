@@ -70,7 +70,7 @@ HISTORY_PATH = None  # set per project in main()
 # --version` prints this plus a sha256 of THIS file, so you can confirm which
 # build is installed and detect a stale console script (compare the installed
 # hash against the toolkit repo's HEAD scripts/ls-check.py). See KI-LS1.
-TOOL_VERSION = "0.1.3"
+TOOL_VERSION = "0.1.4"
 
 
 def _version_string():
@@ -807,6 +807,10 @@ def check_brand_sparky(path):
 
 def check_brand_gradient(css_files, html_files):
     """BRAND-GRADIENT: body uses --ls-bg-gradient."""
+    # An extension with no HTML page (a content script that injects a panel)
+    # has no body of its own to give a background to. Same rule as canonical.
+    if not html_files:
+        return CheckResult("BRAND-GRADIENT", True, "No HTML pages — content-script-only (N/A)")
     for f in css_files:
         content = read_file_safe(f)
         if re.search(r'body\s*\{[^}]*--ls-bg-gradient', content, re.DOTALL):
