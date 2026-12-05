@@ -357,3 +357,44 @@ def test_brand_gradient_not_applicable_without_a_page(tmp_path):
 
     (tmp_path / "popup.css").write_text("body { background: var(--ls-bg-gradient); }\n")
     assert _brand_result(tmp_path, "BRAND-GRADIENT")["passed"] is True
+
+
+def _mv3_result(tmp_path, check_id):
+    result = run_cmd(sys.executable, "scripts/ls-check.py", str(tmp_path), "--only", "mv3", "--json")
+    payload = json.loads(result.stdout)
+    return next(c for c in payload["categories"]["mv3"] if c["id"] == check_id)
+
+
+def test_mv3_settimeout_ignores_test_files_named_background(tmp_path):
+    """The rule is about the service worker. A Node test harness that loads it
+    (tests/background.test.js, with a fake storage object and an injectable
+    timer) is not shipped and is not a service worker. Found on Sponsor Skip
+    2.0.39, 2026-12-05: the commit hook refused the folder over the harness."""
+    _write_ext_manifest(tmp_path, background={"service_worker": "background.js"})
+    (tmp_path / "background.js").write_text(
+        "const id = setTimeout(() => controller.abort(), 8000);\n"
+        "const response = await fetch(url);\n"
+    )
+    harness = (
+        "async function loadBackground({ setTimer = setTimeout } = {}) {\n"
+        "  const state = {};\n"
+        "  const storage = { get: async () => state };\n"
+        "}\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "background.test.js").write_text(harness)
+    (tmp_path / "background.spec.js").write_text(harness)
+    (tmp_path / "__tests__").mkdir()
+    (tmp_path / "__tests__" / "background-helpers.js").write_text(harness)
+
+    assert _mv3_result(tmp_path, "MV3-SETTIMEOUT")["passed"] is True
+
+    # The real service worker is still checked.
+    (tmp_path / "background.js").write_text(
+        "setTimeout(() => {\n"
+        "  chrome.storage.local.set({ saved: true });\n"
+        "}, 5000);\n"
+    )
+    result = _mv3_result(tmp_path, "MV3-SETTIMEOUT")
+    assert result["passed"] is False
+    assert all("tests" not in line.replace(str(tmp_path), "") for line in result.get("details", []))

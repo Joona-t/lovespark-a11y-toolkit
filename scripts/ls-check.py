@@ -70,7 +70,7 @@ HISTORY_PATH = None  # set per project in main()
 # --version` prints this plus a sha256 of THIS file, so you can confirm which
 # build is installed and detect a stale console script (compare the installed
 # hash against the toolkit repo's HEAD scripts/ls-check.py). See KI-LS1.
-TOOL_VERSION = "0.1.4"
+TOOL_VERSION = "0.1.5"
 
 
 def _version_string():
@@ -726,11 +726,28 @@ def check_mv3_storage_key(js_files):
     return CheckResult("MV3-STORAGE-KEY", True, "Storage keys consistent")
 
 
-def check_mv3_settimeout(js_files):
+_JS_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs"}
+_JS_TEST_NAME_RE = re.compile(r"\.(test|spec)\.[cm]?js$", re.IGNORECASE)
+
+
+def _is_js_test_file(f, root=None):
+    """A test file is not shipped and is not the service worker, whatever its
+    name: *.test.js / *.spec.js, or anything under a tests directory inside
+    the project (directories above the project root do not count)."""
+    if _JS_TEST_NAME_RE.search(os.path.basename(f)):
+        return True
+    rel = os.path.relpath(f, root) if root else f
+    parts = rel.replace("\\", "/").split("/")[:-1]
+    return any(p.lower() in _JS_TEST_DIRS for p in parts) if root else False
+
+
+def check_mv3_settimeout(js_files, root=None):
     """MV3-SETTIMEOUT: No setTimeout deferring storage in SW."""
     hits = []
     for f in js_files:
         if "background" not in os.path.basename(f).lower():
+            continue
+        if _is_js_test_file(f, root):
             continue
         content = read_file_safe(f)
         for i, line in enumerate(content.splitlines(), 1):
@@ -1422,7 +1439,7 @@ def run_checks(path, project_type, pre_commit=False, only_category=None):
         results["mv3"] = [
             check_mv3_storage_mix(js_files),
             check_mv3_storage_key(js_files),
-            check_mv3_settimeout(js_files),
+            check_mv3_settimeout(js_files, path),
             check_mv3_debug_guard(js_files),
             check_mv3_dnr_prop(js_files),
             check_mv3_setinterval(js_files),
