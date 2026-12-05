@@ -437,3 +437,189 @@ def test_perm_missing_tabs_only_when_tab_metadata_is_read(tmp_path):
         "chrome.tabs.query({}, (tabs) => tabs.map((tab) => tab.title));\n"
     )
     assert _perm_result(tmp_path)["passed"] is False
+
+
+# ── LS-6: the four strict-gate rules, calibrated on the store fleet (2026-12-05) ──
+# Each case below is a shape that `ls-check --strict` reported on a store extension
+# and that was not a defect, next to a positive control that must stay reported.
+
+def _legacy_mod():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lscheck_legacy", ROOT / "scripts" / "ls-check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a11y_ki004_skips_keyframes_and_takes_a_waiver_with_a_reason(tmp_path):
+    css = tmp_path / "popup.css"
+    css.write_text(
+        "@keyframes pulse {\n"
+        "  0% { opacity: 0.3; }\n"
+        "  50% { opacity: 0.6; }\n"
+        "  0%, 100% { opacity: 0.31; }\n"
+        "}\n"
+        "/* ── Footer ── */\n"
+        ".footer { font-size: 11px; opacity: 0.55; }\n"
+        ".mascot { opacity: 0.61; } /* ls-check-ok A11Y-KI004: an image, not text */\n"
+        ".handle {\n"
+        "  /* ls-check-ok A11Y-KI004: drag state, shown only while dragging */\n"
+        "  opacity: 0.63;\n"
+        "}\n"
+        ".bare { opacity: 0.62; } /* ls-check-ok A11Y-KI004 */\n"
+        ".bar { fill-opacity: 0.2; }\n"
+    )
+    result = _legacy_mod().check_a11y_ki004([str(css)])
+    joined = "\n".join(result.details)
+    assert result.passed is False
+    assert "opacity: 0.55" in joined and "(selector: .footer)" in joined   # real one, selector without the comment
+    assert "opacity: 0.62" in joined          # a waiver with no reason is not a waiver
+    for animated in ("0.3 ", "0.6 ", "0.31"):
+        assert f"opacity: {animated}" not in joined, joined   # animation steps are not a resting state
+    assert "opacity: 0.61" not in joined and "opacity: 0.63" not in joined   # waived, with a reason
+    assert "0.2" not in joined                # fill-opacity is another property
+    assert "2 waived" in result.message
+
+
+def test_a11y_live_knows_buttons_hidden_parts_roles_and_disclosures(tmp_path):
+    html = tmp_path / "popup.html"
+    html.write_text(
+        '<button id="themeToggle"><span id="themeLabel">Retro</span></button>'
+        '<div aria-hidden="true"><span id="deco">x</span></div>'
+        '<div id="countdown" role="timer">25:00</div>'
+        '<button aria-controls="panel" aria-expanded="false">Open</button>'
+        '<div id="panel" style="display:none"></div>'
+        '<div id="palette" role="dialog" style="display:none"></div>'
+        '<span id="version"></span>'
+        '<span id="waivedBare"></span>'
+        '<span id="orphan"></span>'
+    )
+    js = tmp_path / "popup.js"
+    lines = []
+    for eid in ("themeLabel", "deco", "countdown", "version", "waivedBare", "orphan", "notOnAnyPage"):
+        lines += [f"const {eid}El = document.getElementById('{eid}');", f"{eid}El.textContent = 'x';"]
+    for eid in ("panel", "palette"):
+        lines += [f"const {eid}El = document.getElementById('{eid}');", f"{eid}El.style.display = 'block';"]
+    lines += ["// ls-check-ok A11Y-LIVE #version: filled once when the page loads",
+              "// ls-check-ok A11Y-LIVE #waivedBare"]
+    js.write_text("\n".join(lines) + "\n")
+    result = _legacy_mod().check_a11y_live([str(js)], [str(html)])
+    joined = "\n".join(result.details)
+    assert result.passed is False
+    assert "#orphan" in joined            # still reported
+    assert "#waivedBare" in joined        # a waiver with no reason is not a waiver
+    # #notOnAnyPage: the shared theme script looks for an id this extension's pages do not
+    # have; there is no element to mark.
+    for ok in ("#themeLabel", "#deco", "#countdown", "#panel", "#palette", "#version", "#notOnAnyPage"):
+        assert ok not in joined, joined
+    assert "1 waived" in result.message
+
+
+def test_sec_sendmsg_reads_the_whole_statement_and_the_callback(tmp_path):
+    js = tmp_path / "popup.js"
+    pad = "\n".join(f"const pad{n} = {n};" for n in range(8)) + "\n"
+    js.write_text(
+        "chrome.runtime.sendMessage({ action: 'getStats' }, function (data) {\n"
+        "  if (chrome.runtime.lastError || !data) return;\n"
+        "  render(data);\n"
+        "});\n" + pad +
+        "segment._skipPromise = browser.runtime.sendMessage({\n"
+        "  action: 'skipOccurred',\n"
+        "  category: segment.category,\n"
+        "  duration,\n"
+        "  receiptId: segment._receiptId\n"
+        "}).then(result => result?.ok ? result : null).catch(() => null);\n" + pad.replace("pad", "gap") +
+        "function bare() {\n"
+        "  chrome.runtime.sendMessage({ type: 'SET_ENABLED', enabled: true });\n"
+        "}\n"
+    )
+    result = _legacy_mod().check_sec_sendmsg([str(js)])
+    assert result.passed is False
+    assert len(result.details) == 1 and ":28:" in result.details[0], result.details
+
+
+def _storage_key(tmp_path, source):
+    js = tmp_path / "background.js"
+    js.write_text(source)
+    return _legacy_mod().check_mv3_storage_key([str(js)])
+
+
+def test_mv3_storage_key_reads_only_top_level_keys(tmp_path):
+    result = _storage_key(
+        tmp_path,
+        "chrome.storage.local.set({ overlayPosition: { x: null, y: null }, cache: { 0: 1, fetchedAt: 2 } });\n"
+        "chrome.storage.local.get(['overlayPosition', 'cache'], () => {});\n",
+    )
+    assert result.passed is True, result.details
+
+
+def test_mv3_storage_key_whole_reads_named_lists_and_the_legacy_theme_key(tmp_path):
+    whole = tmp_path / "whole"; whole.mkdir()
+    r1 = _storage_key(
+        whole,
+        "chrome.storage.local.set({ streak: 1, streakShields: 2 });\n"
+        "chrome.storage.local.get(null, (data) => use(data));\n"
+        "chrome.storage.local.get(['theme'], () => {});\n"
+        "chrome.storage.local.set({ theme: 'retro' });\n",
+    )
+    assert r1.passed is True, r1.details   # get(null) reads every key
+    named = tmp_path / "named"; named.mkdir()
+    r2 = _storage_key(
+        named,
+        "const STORAGE_KEYS = ['hideShorts', 'hideComments'];\n"
+        "const DEFAULT_SETTINGS = { masterToggle: true, hideMix: false };\n"
+        "chrome.storage.local.set({ hideShorts: true, hideComments: true, masterToggle: true, hideMix: true });\n"
+        "chrome.storage.local.get(STORAGE_KEYS, () => {});\n"
+        "chrome.storage.local.get(DEFAULT_SETTINGS, () => {});\n",
+    )
+    assert r2.passed is True, r2.details   # keys read through a named list or defaults object
+    legacy = tmp_path / "legacy"; legacy.mkdir()
+    r3 = _storage_key(
+        legacy,
+        "chrome.storage.local.get(['theme', 'darkMode'], ({ theme, darkMode }) => {\n"
+        "  if (!theme && darkMode) chrome.storage.local.set({ theme: 'dark' });\n"
+        "});\n",
+    )
+    assert r3.passed is True, r3.details   # darkMode was written by older releases; read once to carry it over
+
+
+def test_mv3_storage_key_still_reports_a_real_mismatch_and_says_when_it_cannot_tell(tmp_path):
+    real = tmp_path / "real"; real.mkdir()
+    r1 = _storage_key(
+        real,
+        "chrome.storage.local.set({ score: 0 });\n"
+        "chrome.storage.local.get(['score', 'genuinelyMissing'], () => {});\n"
+        "chrome.storage.local.set({ neverRead: 1 });\n",
+    )
+    assert r1.passed is False
+    joined = "\n".join(r1.details)
+    assert "Read but never set: genuinelyMissing" in joined
+    assert "Set but never read: neverRead" in joined
+    blind = tmp_path / "blind"; blind.mkdir()
+    r2 = _storage_key(
+        blind,
+        "function save(updates) { chrome.storage.local.set(updates); }\n"
+        "chrome.storage.local.set({ score: 0 });\n"
+        "chrome.storage.local.get(['score', 'writtenThroughUpdates'], () => {});\n",
+    )
+    assert r2.passed is True               # a write through a variable may set any key
+    assert "variable" in r2.message        # and the result says so instead of claiming consistency
+
+
+def test_a11y_live_without_pages_checks_only_ids_the_scripts_create(tmp_path):
+    js = tmp_path / "content.js"
+    js.write_text(
+        "/* Usage: <button id=\"themeToggle\"><span id=\"themeLabel\">Retro</span></button> */\n"
+        "const label = document.getElementById('themeLabel');\n"
+        "if (label) label.textContent = 'Dark';\n"
+        "const panel = document.createElement('div');\n"
+        "panel.id = 'made';\n"
+        "document.body.append(panel);\n"
+        "const made = document.getElementById('made');\n"
+        "made.textContent = 'hello';\n"
+    )
+    result = _legacy_mod().check_a11y_live([str(js)], [])
+    joined = "\n".join(result.details)
+    assert "#made" in joined, joined           # created by the script, so it can be marked
+    assert "#themeLabel" not in joined, joined # no page and no script has this element
