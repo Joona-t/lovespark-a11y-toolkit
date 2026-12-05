@@ -70,7 +70,7 @@ HISTORY_PATH = None  # set per project in main()
 # --version` prints this plus a sha256 of THIS file, so you can confirm which
 # build is installed and detect a stale console script (compare the installed
 # hash against the toolkit repo's HEAD scripts/ls-check.py). See KI-LS1.
-TOOL_VERSION = "0.1.5"
+TOOL_VERSION = "0.1.6"
 
 
 def _version_string():
@@ -990,6 +990,18 @@ def check_perm_missing(path, js_files):
     # `tabs` the same way host_permissions do. (LS-2)
     cs_hosts = [m for cs in data.get("content_scripts", []) for m in cs.get("matches", [])]
     tabs_satisfied = "activeTab" in perms or bool(host_perms) or bool(cs_hosts)
+    # `tabs` unlocks only a tab's url, pendingUrl, title and favIconUrl; tabs.query and
+    # tabs.sendMessage themselves need no permission. An extension that never reads
+    # those (it counts tabs, or messages them by id) does not need it. (LS-5)
+    tabs_js = "\n".join(c for c in (read_file_safe(f) for f in js_files)
+                        if "chrome.tabs." in c or "browser.tabs." in c)
+    reads_tab_metadata = bool(
+        re.search(r"\.(url|pendingUrl|favIconUrl)\b", tabs_js)
+        or re.search(r"\btabs?\w*(\[[^\]]*\])?\??\.title\b", tabs_js, re.IGNORECASE)
+        or re.search(r"tabs\.query\(\s*\{[^}]*\b(url|title)\s*:", tabs_js)
+    )
+    if not reads_tab_metadata:
+        tabs_satisfied = True
 
     missing = []
     for api, perm in api_perm_map.items():

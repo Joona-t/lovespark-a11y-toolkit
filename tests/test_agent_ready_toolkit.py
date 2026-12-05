@@ -398,3 +398,42 @@ def test_mv3_settimeout_ignores_test_files_named_background(tmp_path):
     result = _mv3_result(tmp_path, "MV3-SETTIMEOUT")
     assert result["passed"] is False
     assert all("tests" not in line.replace(str(tmp_path), "") for line in result.get("details", []))
+
+
+def _perm_result(tmp_path):
+    result = run_cmd(sys.executable, "scripts/ls-check.py", str(tmp_path), "--json")
+    payload = json.loads(result.stdout)
+    return next(c for cs in payload["categories"].values() for c in cs if c["id"] == "PERM-MISSING")
+
+
+def test_perm_missing_tabs_only_when_tab_metadata_is_read(tmp_path):
+    """chrome.tabs.query and tabs.sendMessage need no permission. `tabs` only
+    unlocks a tab's url, pendingUrl, title and favIconUrl. Found on Are You
+    Cooked 2.1.37, 2026-12-05: it only counts tabs (storage permission alone)
+    and the rule demanded the broader `tabs` permission."""
+    _write_ext_manifest(tmp_path, permissions=["storage"], background={"service_worker": "background.js"})
+    (tmp_path / "background.js").write_text(
+        "async function countTabs() {\n"
+        "  const tabs = await chrome.tabs.query({ windowType: 'normal' });\n"
+        "  return tabs.length;\n"
+        "}\n"
+    )
+    assert _perm_result(tmp_path)["passed"] is True
+
+    # Reading a tab's address without tabs, activeTab or host access is still a miss.
+    (tmp_path / "background.js").write_text(
+        "chrome.tabs.query({}, (tabs) => { for (const t of tabs) console.log(t.url); });\n"
+    )
+    assert _perm_result(tmp_path)["passed"] is False
+
+    # So is filtering the query by address.
+    (tmp_path / "background.js").write_text(
+        "chrome.tabs.query({ url: '*://*.example.com/*' }, (tabs) => tabs.length);\n"
+    )
+    assert _perm_result(tmp_path)["passed"] is False
+
+    # And reading the title.
+    (tmp_path / "background.js").write_text(
+        "chrome.tabs.query({}, (tabs) => tabs.map((tab) => tab.title));\n"
+    )
+    assert _perm_result(tmp_path)["passed"] is False
