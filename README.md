@@ -1,6 +1,6 @@
 # LoveSpark Accessibility Toolkit
 
-Recursive improvement system that prevents accessibility errors during development. CLI tools, Claude Code slash commands, and a persistent knowledge base that gets smarter with every build.
+Recursive improvement system that prevents accessibility errors during development. CLI tools, AI slash commands, and a persistent knowledge base that gets smarter with every build.
 
 ## What's Inside
 
@@ -12,7 +12,7 @@ framework/        Architecture docs
   accessibility-framework.md   Pre-verified tokens, component patterns, hard rules
   toolkit.md                   Master index of all LoveSpark tools and skills
 
-commands/         Claude Code slash commands (deploy to ~/.claude/commands/)
+commands/         AI slash commands (deploy to ~/.claude/commands/)
   audit-a11y.md          Full accessibility audit (contrast + ARIA + keyboard + touch + motion)
   build-accessible.md    Guided accessible UI builder
   postmortem.md          Captures learnings after builds into knowledge base
@@ -34,7 +34,7 @@ python3 scripts/audit-contrast.py --json              # machine-readable
 python3 scripts/audit-contrast.py --history           # track regressions
 ```
 
-### Claude Code Slash Commands
+### AI Slash Commands
 Copy commands to `~/.claude/commands/` to enable:
 - `/audit-a11y` -- run before marking any UI done
 - `/build-accessible` -- use when building new UIs
