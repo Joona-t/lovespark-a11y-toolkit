@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "LoveSpark accessibility, contrast, and agent-ready quality gates."
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
 authors = [{name = "Joona"}]
-
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 [project.scripts]
 ls-check = "lovespark_a11y_toolkit.cli:ls_check_main"
 ls-audit-contrast = "lovespark_a11y_toolkit.cli:audit_contrast_main"

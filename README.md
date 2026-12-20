@@ -52,7 +52,7 @@ Each cycle makes the next build better. No more repeating the same mistakes.
 
 ## License
 
-MIT
+MITNC-1.0
 
 
 ## Install
