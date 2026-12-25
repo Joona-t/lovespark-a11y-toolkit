@@ -93,24 +93,97 @@ def detect_project_type(path):
 
 # ── File Collection ───────────────────────────────────────────────────────
 
+_SKIP_DIRS = frozenset(("node_modules", ".git", "__pycache__", ".build"))
+
+# Per-run file content and manifest caches (populated inside run_checks() and
+# cleared in finally so standalone helper calls always read fresh disk state).
+_READ_CACHE = None
+_MANIFEST_CACHE = None
+
+# Precompiled hot-path regexes
+_RE_PINK_ACCENT = re.compile(r'background.*--ls-pink-accent')
+_RE_OPACITY = re.compile(r'opacity:\s*(0\.\d+)')
+_RE_OUTLINE_NONE = re.compile(r'outline:\s*(?:none|0[^.])')
+_RE_ANIM = re.compile(r'transition:|animation:')
+_RE_EMOJI_BTN = re.compile(
+    r'<button[^>]*>([^<]*[\U00010000-\U0010ffff✕✖✗✘×➜→←↑↓★☆♥♡●○■□▲△▼▽][^<]*)</button>',
+    re.UNICODE,
+)
+_RE_GET_EL_ID = re.compile(r"getElementById\(['\"](\w+)['\"]\)")
+_RE_ANIMATE_COUNT = re.compile(r'animateCount\(')
+_RE_INPUT_TAG = re.compile(r'<input\b([^>]*)>')
+_RE_ID_ATTR = re.compile(r'id=["\']([^"\']+)["\']')
+_RE_INNERHTML = re.compile(r'\.innerHTML\s*=')
+_ALLOW_CDN_HOSTS = (
+    r'fonts\.googleapis\.com|fonts\.gstatic\.com|'
+    r'lovespark\.love|ko-fi\.com|github\.com/Joona-t|joona-t\.github\.io'
+)
+_RE_CDN = re.compile(
+    r'<(?:script|link|img)\b[^>]*\b(?:src|href)=["\']https?://(?!' + _ALLOW_CDN_HOSTS + r')'
+)
+_RE_EMPTY_CATCH = re.compile(r'catch\s*(?:\([^)]*\))?\s*\{(\s*)\}')
+_RE_STORAGE_SET = re.compile(r'storage\.local\.set\(\s*\{([^}]+)\}')
+_RE_STORAGE_GET = re.compile(r"storage\.local\.get\(\s*\[([^\]]+)\]")
+_RE_WORD_KEY = re.compile(r"(\w+)\s*:")
+_RE_STR_KEY = re.compile(r"['\"](\w+)['\"]")
+_RE_DEBUG_GUARD = re.compile(r'if\s*\(.*onRuleMatchedDebug')
+_RE_BODY_GRADIENT = re.compile(r'body\s*\{[^}]*--ls-bg-gradient', re.DOTALL)
+_RE_UNSAFE = re.compile(r'\bunsafe\b')
+_RE_DEF_FUNC = re.compile(r'def\s+\w+\s*\(([^)]*)\)')
+_RE_PUBLIC_DEF = re.compile(r'^def\s+[a-z]')
+
+
+def collect_files_by_ext(path, exts):
+    """Collect files for multiple extensions in a single directory walk."""
+    by_ext = {ext: [] for ext in exts}
+    ext_tuple = tuple(exts)
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        for f in files:
+            if f.endswith(ext_tuple):
+                full_path = os.path.join(root, f)
+                for ext in ext_tuple:
+                    if f.endswith(ext):
+                        by_ext[ext].append(full_path)
+    return by_ext
+
+
 def collect_files(path, ext):
     """Collect files by extension, excluding node_modules and .git."""
-    results = []
-    for root, dirs, files in os.walk(path):
-        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__pycache__", ".build")]
-        for f in files:
-            if f.endswith(ext):
-                results.append(os.path.join(root, f))
-    return results
+    return collect_files_by_ext(path, (ext,))[ext]
 
 
 def read_file_safe(path):
-    """Read file contents, return empty string on error."""
+    """Read file contents, using the active per-run cache when available."""
+    key = str(path)
+    if _READ_CACHE is not None and key in _READ_CACHE:
+        return _READ_CACHE[key]
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+            data = f.read()
     except OSError:
-        return ""
+        data = ""
+    if _READ_CACHE is not None:
+        _READ_CACHE[key] = data
+    return data
+
+
+def _read_manifest_json(path):
+    """Read and parse manifest.json, memoized per run_checks() invocation."""
+    key = str(Path(path) / "manifest.json")
+    if _MANIFEST_CACHE is not None and key in _MANIFEST_CACHE:
+        return _MANIFEST_CACHE[key]
+    manifest = Path(key)
+    if not manifest.exists():
+        result = ("missing", None)
+    else:
+        try:
+            result = ("ok", json.loads(manifest.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, OSError):
+            result = ("error", None)
+    if _MANIFEST_CACHE is not None:
+        _MANIFEST_CACHE[key] = result
+    return result
 
 
 # ── Check Result ──────────────────────────────────────────────────────────
@@ -171,12 +244,14 @@ def check_a11y_ki001(css_files):
     hits = []
     for f in css_files:
         content = read_file_safe(f)
-        for i, line in enumerate(content.splitlines(), 1):
-            if re.search(r'background.*--ls-pink-accent', line):
+        if "--ls-pink-accent" not in content:
+            continue
+        lines = content.splitlines()
+        for i, line in enumerate(lines, 1):
+            if _RE_PINK_ACCENT.search(line):
                 # Check context for toggle/slider (safe)
                 start = max(0, i - 6)
-                lines = content.splitlines()[start:i + 5]
-                ctx = "\n".join(lines).lower()
+                ctx = "\n".join(lines[start:i + 5]).lower()
                 if any(w in ctx for w in ("toggle", "slider", "switch", "thumb", "::", "accent-color")):
                     continue
                 hits.append(f"  {f}:{i}")
@@ -192,8 +267,10 @@ def check_a11y_ki004(css_files):
     hits = []
     for f in css_files:
         content = read_file_safe(f)
+        if "opacity:" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
-            m = re.search(r'opacity:\s*(0\.\d+)', line)
+            m = _RE_OPACITY.search(line)
             if m:
                 val = float(m.group(1))
                 if val < 0.85:
@@ -211,7 +288,7 @@ def check_a11y_ki006(css_files):
         if os.path.basename(f) == "lovespark-base.css":
             continue
         content = read_file_safe(f)
-        if re.search(r'outline:\s*(?:none|0[^.])', content):
+        if _RE_OUTLINE_NONE.search(content):
             if ":focus-visible" not in content:
                 hits.append(f"  {f}")
     if hits:
@@ -228,7 +305,7 @@ def check_a11y_ki008(css_files):
         if os.path.basename(f) == "lovespark-base.css":
             continue
         content = read_file_safe(f)
-        has_anim = bool(re.search(r'transition:|animation:', content))
+        has_anim = bool(_RE_ANIM.search(content))
         has_motion = "prefers-reduced-motion" in content
         if has_anim and not has_motion:
             # Check if it loads base.css (which has the global reduced-motion)
@@ -291,10 +368,11 @@ def check_a11y_expanded(html_files, js_files):
 def check_a11y_label(html_files):
     """A11Y-LABEL: emoji/symbol buttons have aria-label."""
     hits = []
-    emoji_btn_re = re.compile(r'<button[^>]*>([^<]*[\U00010000-\U0010ffff✕✖✗✘×➜→←↑↓★☆♥♡●○■□▲△▼▽][^<]*)</button>', re.UNICODE)
     for f in html_files:
         content = read_file_safe(f)
-        for m in emoji_btn_re.finditer(content):
+        if "<button" not in content:
+            continue
+        for m in _RE_EMOJI_BTN.finditer(content):
             # Check if the button tag has aria-label
             btn_start = content.rfind("<button", 0, m.start() + 7)
             btn_tag = content[btn_start:m.end()]
@@ -311,13 +389,18 @@ def check_a11y_live(js_files):
     hits = []
     for f in js_files:
         content = read_file_safe(f)
+        if "getElementById" not in content:
+            continue
+        has_animate = bool(_RE_ANIMATE_COUNT.search(content))
+        has_text_content = ".textContent" in content
+        if not has_animate and not has_text_content:
+            continue
         # Look for patterns like: el.textContent = value (common stat updates)
         dynamic_ids = set()
-        for m in re.finditer(r"getElementById\(['\"](\w+)['\"]\)", content):
+        for m in _RE_GET_EL_ID.finditer(content):
             el_id = m.group(1)
             # Check if this element gets textContent updates
-            if re.search(rf'{el_id}[^;]*\.textContent\s*=', content) or \
-               re.search(r'animateCount\(', content):
+            if has_animate or re.search(rf'{el_id}[^;]*\.textContent\s*=', content):
                 dynamic_ids.add(el_id)
         if dynamic_ids:
             # Just flag as warning — the HTML needs aria-live, not JS
@@ -333,14 +416,16 @@ def check_a11y_input(html_files):
     hits = []
     for f in html_files:
         content = read_file_safe(f)
-        for m in re.finditer(r'<input\b([^>]*)>', content):
+        if "<input" not in content:
+            continue
+        for m in _RE_INPUT_TAG.finditer(content):
             attrs = m.group(1)
             if 'type="hidden"' in attrs or 'type="submit"' in attrs:
                 continue
             has_label = "aria-label" in attrs or "aria-labelledby" in attrs or "id=" in attrs
             if "id=" in attrs:
                 # Check for associated <label for="">
-                id_m = re.search(r'id=["\']([^"\']+)["\']', attrs)
+                id_m = _RE_ID_ATTR.search(attrs)
                 if id_m:
                     has_label = has_label or f'for="{id_m.group(1)}"' in content
             if not has_label:
@@ -374,8 +459,10 @@ def check_sec_innerhtml(js_files):
     hits = []
     for f in js_files:
         content = read_file_safe(f)
+        if ".innerHTML" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
-            if re.search(r'\.innerHTML\s*=', line):
+            if _RE_INNERHTML.search(line):
                 hits.append(f"  {f}:{i}: {line.strip()[:80]}")
     if hits:
         return CheckResult("SEC-INNERHTML", False, "innerHTML assignment found — use textContent or DOM API", hits)
@@ -384,18 +471,16 @@ def check_sec_innerhtml(js_files):
 
 def check_sec_csp(path):
     """SEC-CSP: manifest has content_security_policy."""
-    manifest = Path(path) / "manifest.json"
-    if not manifest.exists():
+    status, data = _read_manifest_json(path)
+    if status == "missing":
         return CheckResult("SEC-CSP", True, "No manifest.json (N/A)")
-    try:
-        data = json.loads(manifest.read_text())
-        if "content_security_policy" in data:
-            return CheckResult("SEC-CSP", True, "CSP present in manifest")
-        return CheckResult("SEC-CSP", False, "No content_security_policy in manifest.json",
-                           ["  Fix: Add content_security_policy.extension_pages to manifest.json"],
-                           severity="warn")
-    except (json.JSONDecodeError, OSError):
+    if status != "ok":
         return CheckResult("SEC-CSP", False, "Could not parse manifest.json", severity="warn")
+    if "content_security_policy" in data:
+        return CheckResult("SEC-CSP", True, "CSP present in manifest")
+    return CheckResult("SEC-CSP", False, "No content_security_policy in manifest.json",
+                       ["  Fix: Add content_security_policy.extension_pages to manifest.json"],
+                       severity="warn")
 
 
 def check_sec_cdn(html_files, js_files):
@@ -408,17 +493,12 @@ def check_sec_cdn(html_files, js_files):
     shared footer.
     """
     hits = []
-    allow_hosts = (
-        r'fonts\.googleapis\.com|fonts\.gstatic\.com|'
-        r'lovespark\.love|ko-fi\.com|github\.com/Joona-t|joona-t\.github\.io'
-    )
-    cdn_re = re.compile(
-        r'<(?:script|link|img)\b[^>]*\b(?:src|href)=["\']https?://(?!' + allow_hosts + r')'
-    )
     for f in html_files + js_files:
         content = read_file_safe(f)
+        if "http://" not in content and "https://" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
-            if cdn_re.search(line):
+            if _RE_CDN.search(line):
                 hits.append(f"  {f}:{i}: {line.strip()[:80]}")
     if hits:
         return CheckResult("SEC-CDN", False, "External CDN links found — bundle locally", hits)
@@ -427,20 +507,18 @@ def check_sec_cdn(html_files, js_files):
 
 def check_sec_ext_connect(path):
     """SEC-EXT-CONNECT: No wildcard externally_connectable."""
-    manifest = Path(path) / "manifest.json"
-    if not manifest.exists():
+    status, data = _read_manifest_json(path)
+    if status == "missing":
         return CheckResult("SEC-EXT-CONNECT", True, "No manifest.json (N/A)")
-    try:
-        data = json.loads(manifest.read_text())
-        ec = data.get("externally_connectable", {})
-        matches = ec.get("matches", [])
-        if any("*" in m and m != "<all_urls>" for m in matches):
-            return CheckResult("SEC-EXT-CONNECT", False,
-                               "Wildcard in externally_connectable",
-                               ["  Fix: Restrict to specific origins"])
-        return CheckResult("SEC-EXT-CONNECT", True, "No wildcard externally_connectable")
-    except (json.JSONDecodeError, OSError):
+    if status != "ok":
         return CheckResult("SEC-EXT-CONNECT", True, "Could not parse manifest.json")
+    ec = data.get("externally_connectable", {})
+    matches = ec.get("matches", [])
+    if any("*" in m and m != "<all_urls>" for m in matches):
+        return CheckResult("SEC-EXT-CONNECT", False,
+                           "Wildcard in externally_connectable",
+                           ["  Fix: Restrict to specific origins"])
+    return CheckResult("SEC-EXT-CONNECT", True, "No wildcard externally_connectable")
 
 
 def check_sec_empty_catch(js_files):
@@ -451,7 +529,7 @@ def check_sec_empty_catch(js_files):
             continue
         content = read_file_safe(f)
         # Pattern: catch (...) { } or catch { }
-        for m in re.finditer(r'catch\s*(?:\([^)]*\))?\s*\{(\s*)\}', content):
+        for m in _RE_EMPTY_CATCH.finditer(content):
             line_num = content[:m.start()].count('\n') + 1
             hits.append(f"  {f}:{line_num}")
     if hits:
@@ -464,6 +542,8 @@ def check_sec_sendmsg(js_files):
     hits = []
     for f in js_files:
         content = read_file_safe(f)
+        if "sendMessage(" not in content:
+            continue
         lines = content.splitlines()
         for i, line in enumerate(lines, 1):
             if "sendMessage(" in line:
@@ -510,11 +590,13 @@ def check_mv3_storage_key(js_files):
     get_keys = set()
     for f in js_files:
         content = read_file_safe(f)
-        for m in re.finditer(r'storage\.local\.set\(\s*\{([^}]+)\}', content):
-            for k in re.findall(r"(\w+)\s*:", m.group(1)):
+        if "storage.local." not in content:
+            continue
+        for m in _RE_STORAGE_SET.finditer(content):
+            for k in _RE_WORD_KEY.findall(m.group(1)):
                 set_keys.add(k)
-        for m in re.finditer(r"storage\.local\.get\(\s*\[([^\]]+)\]", content):
-            for k in re.findall(r"['\"](\w+)['\"]", m.group(1)):
+        for m in _RE_STORAGE_GET.finditer(content):
+            for k in _RE_STR_KEY.findall(m.group(1)):
                 get_keys.add(k)
     if set_keys and get_keys:
         set_only = set_keys - get_keys
@@ -537,12 +619,15 @@ def check_mv3_settimeout(js_files):
         if "background" not in os.path.basename(f).lower():
             continue
         content = read_file_safe(f)
-        for i, line in enumerate(content.splitlines(), 1):
+        if "setTimeout" not in content:
+            continue
+        lines = content.splitlines()
+        for i, line in enumerate(lines, 1):
             if "setTimeout" in line:
                 # Check if storage is referenced nearby
                 ctx_start = max(0, i - 1)
-                ctx_end = min(len(content.splitlines()), i + 10)
-                ctx = "\n".join(content.splitlines()[ctx_start:ctx_end])
+                ctx_end = min(len(lines), i + 10)
+                ctx = "\n".join(lines[ctx_start:ctx_end])
                 if "storage" in ctx:
                     hits.append(f"  {f}:{i}: setTimeout + storage in service worker")
     if hits:
@@ -559,7 +644,7 @@ def check_mv3_debug_guard(js_files):
         content = read_file_safe(f)
         if "onRuleMatchedDebug" in content:
             for i, line in enumerate(content.splitlines(), 1):
-                if re.search(r'if\s*\(.*onRuleMatchedDebug', line):
+                if _RE_DEBUG_GUARD.search(line):
                     hits.append(f"  {f}:{i}")
     if hits:
         return CheckResult("MV3-DEBUG-GUARD", False,
@@ -573,6 +658,8 @@ def check_mv3_dnr_prop(js_files):
     hits = []
     for f in js_files:
         content = read_file_safe(f)
+        if ".matchedRules" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
             if ".matchedRules" in line and "rulesMatchedInfo" not in line:
                 hits.append(f"  {f}:{i}: Use .rulesMatchedInfo instead of .matchedRules")
@@ -589,6 +676,8 @@ def check_mv3_setinterval(js_files):
         if "content" not in os.path.basename(f).lower():
             continue
         content = read_file_safe(f)
+        if "setInterval" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
             if "setInterval" in line:
                 hits.append(f"  {f}:{i}")
@@ -613,7 +702,7 @@ def check_brand_gradient(css_files, html_files):
     """BRAND-GRADIENT: body uses --ls-bg-gradient."""
     for f in css_files:
         content = read_file_safe(f)
-        if re.search(r'body\s*\{[^}]*--ls-bg-gradient', content, re.DOTALL):
+        if _RE_BODY_GRADIENT.search(content):
             return CheckResult("BRAND-GRADIENT", True, "Body uses --ls-bg-gradient")
     return CheckResult("BRAND-GRADIENT", False, "Body doesn't use --ls-bg-gradient background",
                        ["  Fix: Add 'background: var(--ls-bg-gradient)' to body style"])
@@ -675,18 +764,17 @@ def check_brand_lib_wired(html_files):
 
 # ── Permission Checks (extensions) ───────────────────────────────────────
 
-def check_perm_unused(path, js_files):
+def check_perm_unused(path, js_files, all_js=None):
     """PERM-UNUSED: Declared permissions actually used."""
-    manifest = Path(path) / "manifest.json"
-    if not manifest.exists():
+    status, data = _read_manifest_json(path)
+    if status == "missing":
         return CheckResult("PERM-UNUSED", True, "No manifest.json (N/A)")
-    try:
-        data = json.loads(manifest.read_text())
-    except (json.JSONDecodeError, OSError):
+    if status != "ok":
         return CheckResult("PERM-UNUSED", True, "Could not parse manifest.json")
 
     perms = set(data.get("permissions", []))
-    all_js = "\n".join(read_file_safe(f) for f in js_files)
+    if all_js is None:
+        all_js = "\n".join(read_file_safe(f) for f in js_files)
 
     # Map permissions to expected API usage
     perm_api_map = {
@@ -715,18 +803,17 @@ def check_perm_unused(path, js_files):
     return CheckResult("PERM-UNUSED", True, "All declared permissions appear used")
 
 
-def check_perm_missing(path, js_files):
+def check_perm_missing(path, js_files, all_js=None):
     """PERM-MISSING: API calls needing undeclared permissions."""
-    manifest = Path(path) / "manifest.json"
-    if not manifest.exists():
+    status, data = _read_manifest_json(path)
+    if status == "missing":
         return CheckResult("PERM-MISSING", True, "No manifest.json (N/A)")
-    try:
-        data = json.loads(manifest.read_text())
-    except (json.JSONDecodeError, OSError):
+    if status != "ok":
         return CheckResult("PERM-MISSING", True, "Could not parse manifest.json")
 
     perms = set(data.get("permissions", []))
-    all_js = "\n".join(read_file_safe(f) for f in js_files)
+    if all_js is None:
+        all_js = "\n".join(read_file_safe(f) for f in js_files)
 
     api_perm_map = {
         "chrome.tabs.query": "tabs",
@@ -816,14 +903,17 @@ def check_rust_test(path):
         return CheckResult("RUST-TEST", False, "cargo not found or timeout", severity="warn")
 
 
-def check_rust_unsafe(path):
+def check_rust_unsafe(path, rs_files=None):
     """RUST-UNSAFE: Audit unsafe blocks."""
-    rs_files = collect_files(path, ".rs")
+    if rs_files is None:
+        rs_files = collect_files(path, ".rs")
     hits = []
     for f in rs_files:
         content = read_file_safe(f)
+        if "unsafe" not in content:
+            continue
         for i, line in enumerate(content.splitlines(), 1):
-            if re.search(r'\bunsafe\b', line) and not line.strip().startswith("//"):
+            if _RE_UNSAFE.search(line) and not line.strip().startswith("//"):
                 hits.append(f"  {f}:{i}: {line.strip()[:60]}")
     if hits:
         return CheckResult("RUST-UNSAFE", False,
@@ -834,16 +924,17 @@ def check_rust_unsafe(path):
 
 # ── Python Checks ────────────────────────────────────────────────────────
 
-def check_python_typehints(path):
+def check_python_typehints(path, py_files=None):
     """PY-TYPEHINTS: Functions have type hints."""
-    py_files = [f for f in collect_files(path, ".py") if "/tests/" not in str(f) and "/scripts/" not in str(f)]
+    if py_files is None:
+        py_files = collect_files(path, ".py")
+    py_files = [f for f in py_files if "/tests/" not in str(f) and "/scripts/" not in str(f)]
     total_funcs = 0
     typed_funcs = 0
     for f in py_files:
         content = read_file_safe(f)
-        for m in re.finditer(r'def\s+\w+\s*\(([^)]*)\)', content):
+        for m in _RE_DEF_FUNC.finditer(content):
             total_funcs += 1
-            sig = m.group(0)
             if "->" in content[m.end():m.end() + 30]:
                 typed_funcs += 1
     if total_funcs == 0:
@@ -856,15 +947,17 @@ def check_python_typehints(path):
                        severity="warn")
 
 
-def check_python_docstrings(path):
+def check_python_docstrings(path, py_files=None):
     """PY-DOCSTRINGS: Public functions have docstrings."""
-    py_files = [f for f in collect_files(path, ".py") if "/tests/" not in str(f) and "/scripts/" not in str(f)]
+    if py_files is None:
+        py_files = collect_files(path, ".py")
+    py_files = [f for f in py_files if "/tests/" not in str(f) and "/scripts/" not in str(f)]
     missing = []
     for f in py_files:
         content = read_file_safe(f)
         lines = content.splitlines()
         for i, line in enumerate(lines):
-            if re.match(r'^def\s+[a-z]', line) and not line.strip().startswith("def _"):
+            if _RE_PUBLIC_DEF.match(line) and not line.strip().startswith("def _"):
                 # Check next non-empty line for docstring
                 for j in range(i + 1, min(i + 3, len(lines))):
                     stripped = lines[j].strip()
@@ -886,9 +979,10 @@ def check_python_docstrings(path):
 
 # ── iOS Checks ───────────────────────────────────────────────────────────
 
-def check_ios_a11y_labels(path):
+def check_ios_a11y_labels(path, swift_files=None):
     """IOS-A11Y: SwiftUI views have accessibility labels."""
-    swift_files = collect_files(path, ".swift")
+    if swift_files is None:
+        swift_files = collect_files(path, ".swift")
     if not swift_files:
         return CheckResult("IOS-A11Y", True, "No Swift files (N/A)")
     views_without = []
@@ -904,12 +998,15 @@ def check_ios_a11y_labels(path):
     return CheckResult("IOS-A11Y", True, "SwiftUI views have accessibility labels")
 
 
-def check_ios_info_plist(path):
+def check_ios_info_plist(path, plist_files=None, swift_files=None):
     """IOS-PLIST: Info.plist present and valid."""
-    plist_files = collect_files(path, ".plist")
+    if plist_files is None:
+        plist_files = collect_files(path, ".plist")
     if plist_files:
         return CheckResult("IOS-PLIST", True, "Info.plist present")
-    if collect_files(path, ".swift"):
+    if swift_files is None:
+        swift_files = collect_files(path, ".swift")
+    if swift_files:
         return CheckResult("IOS-PLIST", False, "No Info.plist found", severity="warn")
     return CheckResult("IOS-PLIST", True, "No Swift project (N/A)")
 
@@ -958,16 +1055,10 @@ CATEGORIES = {
 
 def run_checks(path, project_type, pre_commit=False, only_category=None):
     """Run all applicable checks and return {category: [CheckResult]}."""
+    global _READ_CACHE, _MANIFEST_CACHE
     path = str(Path(path).resolve())
 
-    # Collect files
-    css_files = collect_files(path, ".css")
-    js_files = collect_files(path, ".js")
-    html_files = collect_files(path, ".html")
-
-    results = {}
-
-    # Determine which categories to run
+    # Determine which categories to run before walking the filesystem
     categories_to_run = {}
     for cat_name, cat_info in CATEGORIES.items():
         if only_category and cat_name != only_category:
@@ -975,96 +1066,127 @@ def run_checks(path, project_type, pre_commit=False, only_category=None):
         if project_type in cat_info["types"]:
             categories_to_run[cat_name] = cat_info
 
-    # Accessibility
-    if "accessibility" in categories_to_run:
-        checks = []
-        if not pre_commit:
-            checks.append(check_a11y_contrast(path))
-        checks.extend([
-            check_a11y_ki001(css_files),
-            check_a11y_ki004(css_files),
-            check_a11y_ki006(css_files),
-            check_a11y_ki008(css_files),
-            check_a11y_dialog(html_files),
-            check_a11y_expanded(html_files, js_files),
-            check_a11y_label(html_files),
-            check_a11y_live(js_files),
-            check_a11y_input(html_files),
-            check_a11y_touch(css_files),
-            check_a11y_lang(html_files),
-        ])
-        results["accessibility"] = checks
-
-    # Security
-    if "security" in categories_to_run:
-        results["security"] = [
-            check_sec_innerhtml(js_files),
-            check_sec_csp(path),
-            check_sec_cdn(html_files, js_files),
-            check_sec_ext_connect(path),
-            check_sec_empty_catch(js_files),
-            check_sec_sendmsg(js_files),
-        ]
-
-    # MV3
-    if "mv3" in categories_to_run:
-        results["mv3"] = [
-            check_mv3_storage_mix(js_files),
-            check_mv3_storage_key(js_files),
-            check_mv3_settimeout(js_files),
-            check_mv3_debug_guard(js_files),
-            check_mv3_dnr_prop(js_files),
-            check_mv3_setinterval(js_files),
-        ]
-
-    # Brand
-    if "brand" in categories_to_run:
-        checks = [
-            check_brand_sparky(path),
-            check_brand_gradient(css_files, html_files),
-            check_brand_theme(path, html_files, js_files),
-            check_brand_lib_wired(html_files),
-        ]
-        if not pre_commit:
-            checks.append(check_brand_lib_sync(path))
-        results["brand"] = checks
-
-    # Permissions
-    if "permissions" in categories_to_run:
-        results["permissions"] = [
-            check_perm_unused(path, js_files),
-            check_perm_missing(path, js_files),
-        ]
-
-    # Quality
-    if "quality" in categories_to_run:
-        results["quality"] = [
-            check_qual_readme(path),
-            check_qual_license(path),
-            check_qual_gitignore(path),
-            check_qual_bugs_log(path),
-        ]
-
-    # Rust
+    # Collect only the extensions needed for the selected categories in ONE walk
+    needed_exts = []
+    if categories_to_run.keys() & {"accessibility", "security", "mv3", "brand", "permissions"}:
+        needed_exts.extend((".css", ".js", ".html"))
     if "rust" in categories_to_run:
-        checks = [check_rust_unsafe(path)]
-        if not pre_commit:
-            checks = [check_rust_clippy(path), check_rust_test(path)] + checks
-        results["rust"] = checks
-
-    # Python
+        needed_exts.append(".rs")
     if "python" in categories_to_run:
-        results["python"] = [
-            check_python_typehints(path),
-            check_python_docstrings(path),
-        ]
-
-    # iOS
+        needed_exts.append(".py")
     if "ios" in categories_to_run:
-        results["ios"] = [
-            check_ios_a11y_labels(path),
-            check_ios_info_plist(path),
-        ]
+        needed_exts.extend((".swift", ".plist"))
+
+    by_ext = collect_files_by_ext(path, needed_exts) if needed_exts else {}
+    css_files = by_ext.get(".css", [])
+    js_files = by_ext.get(".js", [])
+    html_files = by_ext.get(".html", [])
+    rs_files = by_ext.get(".rs", [])
+    py_files = by_ext.get(".py", [])
+    swift_files = by_ext.get(".swift", [])
+    plist_files = by_ext.get(".plist", [])
+
+    results = {}
+
+    prev_read_cache = _READ_CACHE
+    prev_manifest_cache = _MANIFEST_CACHE
+    _READ_CACHE = {}
+    _MANIFEST_CACHE = {}
+    try:
+        # Accessibility
+        if "accessibility" in categories_to_run:
+            checks = []
+            if not pre_commit:
+                checks.append(check_a11y_contrast(path))
+            checks.extend([
+                check_a11y_ki001(css_files),
+                check_a11y_ki004(css_files),
+                check_a11y_ki006(css_files),
+                check_a11y_ki008(css_files),
+                check_a11y_dialog(html_files),
+                check_a11y_expanded(html_files, js_files),
+                check_a11y_label(html_files),
+                check_a11y_live(js_files),
+                check_a11y_input(html_files),
+                check_a11y_touch(css_files),
+                check_a11y_lang(html_files),
+            ])
+            results["accessibility"] = checks
+
+        # Security
+        if "security" in categories_to_run:
+            results["security"] = [
+                check_sec_innerhtml(js_files),
+                check_sec_csp(path),
+                check_sec_cdn(html_files, js_files),
+                check_sec_ext_connect(path),
+                check_sec_empty_catch(js_files),
+                check_sec_sendmsg(js_files),
+            ]
+
+        # MV3
+        if "mv3" in categories_to_run:
+            results["mv3"] = [
+                check_mv3_storage_mix(js_files),
+                check_mv3_storage_key(js_files),
+                check_mv3_settimeout(js_files),
+                check_mv3_debug_guard(js_files),
+                check_mv3_dnr_prop(js_files),
+                check_mv3_setinterval(js_files),
+            ]
+
+        # Brand
+        if "brand" in categories_to_run:
+            checks = [
+                check_brand_sparky(path),
+                check_brand_gradient(css_files, html_files),
+                check_brand_theme(path, html_files, js_files),
+                check_brand_lib_wired(html_files),
+            ]
+            if not pre_commit:
+                checks.append(check_brand_lib_sync(path))
+            results["brand"] = checks
+
+        # Permissions
+        if "permissions" in categories_to_run:
+            all_js = "\n".join(read_file_safe(f) for f in js_files)
+            results["permissions"] = [
+                check_perm_unused(path, js_files, all_js=all_js),
+                check_perm_missing(path, js_files, all_js=all_js),
+            ]
+
+        # Quality
+        if "quality" in categories_to_run:
+            results["quality"] = [
+                check_qual_readme(path),
+                check_qual_license(path),
+                check_qual_gitignore(path),
+                check_qual_bugs_log(path),
+            ]
+
+        # Rust
+        if "rust" in categories_to_run:
+            checks = [check_rust_unsafe(path, rs_files=rs_files)]
+            if not pre_commit:
+                checks = [check_rust_clippy(path), check_rust_test(path)] + checks
+            results["rust"] = checks
+
+        # Python
+        if "python" in categories_to_run:
+            results["python"] = [
+                check_python_typehints(path, py_files=py_files),
+                check_python_docstrings(path, py_files=py_files),
+            ]
+
+        # iOS
+        if "ios" in categories_to_run:
+            results["ios"] = [
+                check_ios_a11y_labels(path, swift_files=swift_files),
+                check_ios_info_plist(path, plist_files=plist_files, swift_files=swift_files),
+            ]
+    finally:
+        _READ_CACHE = prev_read_cache
+        _MANIFEST_CACHE = prev_manifest_cache
 
     return results
 
